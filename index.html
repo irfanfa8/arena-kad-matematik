@@ -86,20 +86,15 @@ const SOALAN = [
 ];
 
 /* =====================================================================
-   TETAPAN MOD 2 KUMPULAN (TELEFON)  —  diisi sekali sahaja
+   MOD 2 KUMPULAN (TELEFON)  —  tiada tetapan diperlukan
    ---------------------------------------------------------------------
-   Mod ini perlukan Firebase Realtime Database (percuma) untuk
-   menghantar jawapan dan kad dari telefon murid ke skrin utama.
-   1. Pergi ke console.firebase.google.com > buat projek baharu.
-   2. Build > Realtime Database > Create database.
-   3. Tab "Rules", tampal ini dan tekan Publish:
-        { "rules": { "bilik": { ".read": true, ".write": true } } }
-   4. Salin URL pangkalan data (contoh di bawah) dan tampal di sini.
-   5. Letakkan fail ini di laman web https (contoh GitHub Pages,
-      Netlify atau pelayan sekolah) supaya telefon boleh imbas QR.
-   Mod "Lawan Komputer" tetap berfungsi tanpa tetapan ini.
+   Telefon murid bersambung terus ke skrin utama (WebRTC melalui PeerJS,
+   percuma, tanpa akaun). Syarat:
+   - Skrin utama dan telefon perlu ada internet.
+   - Buka game dari laman web https (contoh GitHub Pages), bukan terus
+     dari fail, supaya telefon boleh buka pautan QR.
+   Mod "Lawan Komputer" tidak perlukan internet.
    ===================================================================== */
-const FIREBASE_URL = "";   // contoh: "https://nama-projek-default-rtdb.asia-southeast1.firebasedatabase.app"
 </script>
 <style>
 :root{
@@ -4229,31 +4224,19 @@ function lukisQR(canvas, teks){
   for(let y=0;y<M.length;y++) for(let x=0;x<M.length;x++) if(M[y][x]) c.fillRect((x + 4)*s, (y + 4)*s, s, s);
 }
 
-/* ---------- Firebase Realtime Database (REST, tanpa library) ---------- */
-const fbAda = () => /^https:\/\//.test(FIREBASE_URL.trim());
-const fbUrl = p => `${FIREBASE_URL.trim().replace(/\/+$/,'')}/${p}.json`;
-const fbPut  = (p, d) => fetch(fbUrl(p), {method:'PUT',  body: typeof d === 'string' ? d : JSON.stringify(d)}).catch(() => {});
-const fbPost = (p, d) => fetch(fbUrl(p), {method:'POST', body: JSON.stringify(d)}).catch(() => {});
-const fbDel  = p => fetch(fbUrl(p), {method:'DELETE', keepalive:true}).catch(() => {});
-const fbGet  = p => fetch(fbUrl(p)).then(r => r.ok ? r.json() : null).catch(() => null);
-function fbDengar(p, fn, bilaRalat){
-  const es = new EventSource(fbUrl(p));
-  const h = e => { try{ const m = JSON.parse(e.data); if(m) fn(e.type, m.path, m.data); }catch(_){} };
-  es.addEventListener('put', h); es.addEventListener('patch', h);
-  es.onerror = () => { if(bilaRalat) bilaRalat(); };
-  return es;
-}
-function terapkan(akar, laluan, data){
-  const seg = laluan.split('/').filter(Boolean);
-  if(!seg.length) return data;
-  const root = (akar && typeof akar === 'object') ? akar : {}; let cur = root;
-  for(let i=0;i<seg.length-1;i++){ if(!cur[seg[i]] || typeof cur[seg[i]] !== 'object') cur[seg[i]] = {}; cur = cur[seg[i]]; }
-  if(data === null) delete cur[seg[seg.length-1]]; else cur[seg[seg.length-1]] = data;
-  return root;
-}
-function gabung(akar, jenis, laluan, data){
-  if(jenis === 'put') return terapkan(akar, laluan, data);
-  let r = akar; for(const k in (data || {})) r = terapkan(r, laluan.replace(/\/$/,'') + '/' + k, data[k]); return r;
+/* ---------- Sambungan terus telefon <-> skrin utama (PeerJS / WebRTC) ---------- */
+const PEERJS_URL = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
+const idHos = kod => 'arena-kad-matematik-' + kod;
+let janjiPeerJS = null;
+function muatPeerJS(){
+  if(window.Peer) return Promise.resolve();
+  if(!janjiPeerJS) janjiPeerJS = new Promise((ok, gagal) => {
+    const sc = document.createElement('script'); sc.src = PEERJS_URL; sc.async = true;
+    sc.onload = () => window.Peer ? ok() : gagal(new Error('PeerJS'));
+    sc.onerror = () => { janjiPeerJS = null; sc.remove(); gagal(new Error('PeerJS')); };
+    document.head.appendChild(sc);
+  });
+  return janjiPeerJS;
 }
 
 /* ---------- Soalan ---------- */
@@ -4318,7 +4301,6 @@ function mulaGame(){
     $('#lblA').textContent = 'Merah'; $('#lblB').textContent = 'Biru';
     $('#btnQR').classList.remove('sembunyi');
     ON.g++; ON.lobiSemasaMain = false;
-    fbDel(`bilik/${ON.kod}/acara`);
   } else {
     pB.style.display = ''; pB.className = 'panel t0'; binaPanel(pB, G.sides[0]);
     $('#lblA').textContent = 'Komputer'; $('#lblB').textContent = 'Kamu';
@@ -4747,42 +4729,65 @@ $('#btnKeluar').addEventListener('click', () => {
    Skrin utama jalankan pertempuran. Telefon hantar jawapan dan kad,
    skrin utama hantar keadaan (eliksir, masa, askar, menara) ke telefon.
    ===================================================================== */
-const ON = { kod:null, g:0, esAcara:null, esPemain:null, pokok:null, pemain:null, diproses:new Set(), snapAkhir:'', sibuk:false, masaAkhir:0, lobiSemasaMain:false };
+const ON = { kod:null, g:0, peer:null, pemain:{p0:{}, p1:{}}, snapAkhir:'', masaAkhir:0, lobiSemasaMain:false };
 
 function kodRawak(){ const h = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let s = ''; for(let i=0;i<4;i++) s += h[Math.floor(Math.random()*h.length)]; return s; }
 function pautanPemain(team){ return location.href.split(/[?#]/)[0] + `?bilik=${ON.kod}&pasukan=${team}`; }
+function amaranFail(){
+  return location.protocol === 'file:' ? `<div class="amaran"><b>Perhatian:</b> fail ini dibuka terus dari komputer, jadi telefon tidak dapat buka pautan QR.
+      Letakkan fail di laman web https (contoh GitHub Pages atau Netlify), kemudian buka game dari pautan laman web itu.</div>` : '';
+}
 
 function bukaLobiBaru(){
-  const amaran = $('#lobiAmaran');
-  amaran.innerHTML = '';
   $('#btnTutupLobi').textContent = 'Kembali ke menu';
   $('#btnMulaOnline').classList.remove('sembunyi');
-  if(!fbAda()){
-    $('#qrGrid').classList.add('sembunyi'); $('#barisKod').classList.add('sembunyi'); $('#btnMulaOnline').classList.add('sembunyi');
-    amaran.innerHTML = `<div class="amaran"><b>Mod 2 Kumpulan belum disediakan.</b><br>Mod ini perlukan pangkalan data percuma Firebase supaya telefon murid boleh hantar jawapan ke skrin ini.
-      <ol><li>Buka <code>console.firebase.google.com</code> dan buat projek baharu.</li>
-      <li>Pilih Build › Realtime Database › Create database.</li>
-      <li>Di tab Rules, tampal <code>{ "rules": { "bilik": { ".read": true, ".write": true } } }</code> dan tekan Publish.</li>
-      <li>Buka fail game ini dengan Notepad. Tampal URL pangkalan data pada baris <code>const FIREBASE_URL = ""</code> di bahagian atas.</li>
-      <li>Letakkan fail di laman web https (contoh GitHub Pages atau Netlify) supaya telefon boleh imbas QR.</li></ol></div>`;
-    tunjukSkrin('skrinLobi'); return;
-  }
   $('#qrGrid').classList.remove('sembunyi'); $('#barisKod').classList.remove('sembunyi');
-  if(location.protocol === 'file:'){
-    amaran.innerHTML = `<div class="amaran"><b>Perhatian:</b> fail ini dibuka terus dari komputer, jadi telefon tidak dapat buka pautan QR.
-      Letakkan fail di laman web https (contoh GitHub Pages atau Netlify), kemudian buka game dari pautan laman web itu.</div>`;
-  }
   tutupBilik();
-  ON.kod = kodRawak(); ON.g = 0; ON.pokok = null; ON.pemain = null; ON.snapAkhir = '';
-  fbPut(`bilik/${ON.kod}`, { info:{ tahap:cfg.tahap, minit:+cfg.minit, dibuat:Date.now() }, keadaan:{ s:'lobi', g:0 } });
-  $('#kodBilik').textContent = ON.kod;
-  [0,1].forEach(t => { const url = pautanPemain(t); lukisQR($('#qr'+t), url); $('#pt'+t).textContent = url; });
+  ON.g = 0; ON.snapAkhir = ''; ON.pemain = {p0:{}, p1:{}};
+  [0,1].forEach(t => { $('#sb'+t).dataset.n = 0; });
   kemasLobi();
-  ON.esPemain = fbDengar(`bilik/${ON.kod}/pemain`, (j, p, d) => { ON.pemain = gabung(ON.pemain, j, p, d); kemasLobi(); });
-  ON.esAcara = fbDengar(`bilik/${ON.kod}/acara`, (j, p, d) => { ON.pokok = gabung(ON.pokok, j, p, d); prosesSemuaAcara(); });
   tunjukSkrin('skrinLobi');
+  bukaBilikHos(0);
 }
-function bilPemain(team){ const t = ON.pemain && ON.pemain['p' + team]; return t && typeof t === 'object' ? Object.keys(t).length : 0; }
+function bukaBilikHos(cubaan){
+  const amaran = $('#lobiAmaran'), kod = kodRawak();
+  ON.kod = kod;
+  $('#kodBilik').textContent = kod;
+  [0,1].forEach(t => { const url = pautanPemain(t); lukisQR($('#qr'+t), url); $('#pt'+t).textContent = url; });
+  amaran.innerHTML = amaranFail() + `<p class="nota">⏳ Menyediakan bilik...</p>`;
+  const gagal = () => { if(ON.kod === kod) amaran.innerHTML = amaranFail() + `<div class="amaran"><b>Tidak dapat buka bilik.</b>
+      Mod 2 Kumpulan perlukan internet. Semak sambungan komputer ini, tekan "Kembali ke menu" dan cuba semula.</div>`; };
+  muatPeerJS().then(() => {
+    if(ON.kod !== kod) return;
+    const peer = new Peer(idHos(kod)); ON.peer = peer;
+    let pernahBuka = false;
+    peer.on('open', () => { if(ON.peer !== peer) return; pernahBuka = true; amaran.innerHTML = amaranFail(); });
+    peer.on('connection', conn => { if(ON.peer === peer) terimaSambungan(conn); else conn.close(); });
+    // Sambungan ke pelayan perantara terputus: telefon yang sudah sambung tidak terjejas, cuba semula supaya telefon baharu boleh masuk.
+    peer.on('disconnected', () => setTimeout(() => { if(ON.peer === peer && peer.disconnected && !peer.destroyed) peer.reconnect(); }, 2000));
+    peer.on('error', err => {
+      if(ON.peer !== peer || err.type === 'peer-unavailable') return;
+      if(err.type === 'unavailable-id' && cubaan < 5){ ON.peer = null; peer.destroy(); bukaBilikHos(cubaan + 1); return; }
+      if(!pernahBuka) gagal();
+    });
+  }).catch(gagal);
+}
+function terimaSambungan(conn){
+  const m = conn.metadata || {}, team = m.pasukan === 0 || m.pasukan === 1 ? m.pasukan : -1;
+  if(team < 0){ conn.close(); return; }
+  const dev = String(m.dev || conn.peer).slice(0, 40), kump = ON.pemain['p' + team];
+  conn.on('open', () => {
+    const lama = kump[dev]; kump[dev] = conn;
+    if(lama && lama !== conn) lama.close();
+    conn.send({ t:'info', tahap:cfg.tahap, minit:+cfg.minit });
+    conn.send({ t:'k', d:snapshot() });
+    kemasLobi();
+  });
+  conn.on('data', ev => { if(ev && typeof ev === 'object' && ev.t === 'a') prosesAcara(team, ev); });
+  const buang = () => { if(kump[dev] === conn){ delete kump[dev]; kemasLobi(); } };
+  conn.on('close', buang); conn.on('error', buang);
+}
+function bilPemain(team){ return Object.keys(ON.pemain['p' + team]).length; }
 function kemasLobi(){
   [0,1].forEach(t => { const n = bilPemain(t), el = $('#sb'+t);
     const lama = +el.dataset.n || 0; if(n > lama) sfx('sertai'); el.dataset.n = n;
@@ -4802,12 +4807,6 @@ $('#btnQR').addEventListener('click', () => {
   $('#btnMulaOnline').classList.add('sembunyi'); $('#btnTutupLobi').textContent = 'Kembali ke perlawanan';
   tunjukSkrin('skrinLobi');
 });
-function prosesSemuaAcara(){
-  for(const t of [0,1]){
-    const evs = ON.pokok && ON.pokok['p' + t]; if(!evs || typeof evs !== 'object') continue;
-    for(const id in evs){ if(ON.diproses.has(id)) continue; ON.diproses.add(id); prosesAcara(t, evs[id]); }
-  }
-}
 function prosesAcara(team, ev){
   if(!G || G.mode !== 'online' || G.state !== 'main' || !ev) return;
   const s = G.sides[team];
@@ -4832,26 +4831,28 @@ function snapshot(){
   if(G.state !== 'main') d.p = G.pemenang;
   return d;
 }
+function semuaSambungan(){ return [0,1].flatMap(t => Object.values(ON.pemain['p' + t])); }
 function hantarKeadaan(now){
-  if(ON.sibuk || now - ON.masaAkhir < 220) return;
-  const js = JSON.stringify(snapshot()); if(js === ON.snapAkhir) return;
-  ON.sibuk = true; ON.masaAkhir = now; ON.snapAkhir = js;
-  const kod = ON.kod;
-  fbPut(`bilik/${kod}/keadaan`, js).finally(() => { ON.sibuk = false; });
+  if(now - ON.masaAkhir < 150) return;
+  ON.masaAkhir = now;
+  const d = snapshot(), js = JSON.stringify(d); if(js === ON.snapAkhir) return;
+  ON.snapAkhir = js;
+  for(const c of semuaSambungan()) if(c.open) try{ c.send({ t:'k', d }); }catch(e){}
 }
 function tutupBilik(){
-  if(ON.esAcara) ON.esAcara.close(); if(ON.esPemain) ON.esPemain.close();
-  ON.esAcara = ON.esPemain = null;
-  if(ON.kod) fbDel(`bilik/${ON.kod}`);
+  for(const c of semuaSambungan()) if(c.open) try{ c.send({ t:'tutup' }); }catch(e){}
+  const peer = ON.peer; ON.peer = null; ON.pemain = {p0:{}, p1:{}};
+  if(peer) setTimeout(() => peer.destroy(), 400);   // beri masa mesej 'tutup' sampai ke telefon
   ON.kod = null; $('#btnQR').classList.add('sembunyi');
 }
-window.addEventListener('pagehide', () => { if(ON.kod) fbDel(`bilik/${ON.kod}`); });
+window.addEventListener('pagehide', () => { if(ON.peer) ON.peer.destroy(); });
 
 /* =====================================================================
    MOD 2 KUMPULAN — TELEFON MURID (PEMAIN)
    ===================================================================== */
-const P = { kod:null, team:0, dev:'', es:null, g:undefined, s:undefined, m:null, x2:false };
-function hantarAcara(ev){ if(P.kod) fbPost(`bilik/${P.kod}/acara/p${P.team}`, ev); }
+const P = { kod:null, team:0, dev:'', peer:null, conn:null, g:undefined, s:undefined, m:null, x2:false,
+            pernah:false, tamat:false, sedang:false, gagal:0, cubaT:0, hadT:0 };
+function hantarAcara(ev){ if(P.conn && P.conn.open) try{ P.conn.send(Object.assign({ t:'a' }, ev)); }catch(e){} }
 
 async function mulaPemain(kod, team){
   P.kod = kod; P.team = team;
@@ -4861,28 +4862,76 @@ async function mulaPemain(kod, team){
   $('#panelA').style.display = 'none'; $('#btnKeluar').classList.add('sembunyi'); $('#btnQR').classList.add('sembunyi');
   $('#lblA').textContent = 'Lawan'; $('#lblB').textContent = 'Kita';
   if(team === 1){ const h = document.querySelectorAll('.skor-hud'); h[0].className = 'skor-hud t0'; h[1].className = 'skor-hud t1'; }
-  if(!fbAda()){ lapisan(`<h2>Tidak dapat sambung</h2><p class="sub">Game ini belum ditetapkan untuk mod telefon. Minta cikgu semak tetapan FIREBASE_URL.</p>`); return; }
   lapisan(`<h2>Menyambung...</h2><p class="sub">Kod bilik ${kod}</p>`);
-  const info = await fbGet(`bilik/${kod}/info`);
-  if(!info){ lapisan(`<h2>Bilik tidak dijumpai</h2><p class="sub">Kod bilik ${kod} sudah tamat atau salah. Imbas semula QR di skrin cikgu.</p>`); return; }
-  const side = buatSisi(team, false); side.zon = 0;
+  try{ await muatPeerJS(); }
+  catch(e){ lapisan(`<h2>Tidak dapat sambung</h2><p class="sub">Semak internet telefon ini, kemudian imbas semula QR di skrin cikgu.</p>`); return; }
+  sambungPemain();
+  document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'visible') sambungPemain(); });
+  window.addEventListener('pagehide', () => { if(P.peer) P.peer.destroy(); });
+}
+function sediaPemain(info){
+  const team = P.team, side = buatSisi(team, false); side.zon = 0;
   G = { mode:'pemain', state:'tunggu', ents:[], proj:[], fx:[], part:[], sides:[side], dek:buatDek(info.tahap), x2:false,
         towers:menaraPemain(team), units:new Map(), baki:(+info.minit || 3)*60 };
   G.ents = G.towers.slice();
   const pB = $('#panelB'); pB.style.display = ''; pB.className = 'panel t' + team; binaPanel(pB, side);
   requestAnimationFrame(saizSemula);
   lapisanTunggu();
-  daftarPeranti();
-  P.es = fbDengar(`bilik/${kod}/keadaan`, (j, p, d) => {
-      P.data = gabung(P.data, j, p, d);
-      if(!P.data && P.pernah){ G.state = 'tunggu'; P.es.close(); lapisan(`<h2>Permainan sudah ditutup</h2><p class="sub">Cikgu sudah tutup bilik ini. Imbas QR baharu untuk main lagi.</p>`); return; }
-      if(P.data) P.pernah = true;
-      terimaKeadaan(P.data); },
-    () => toast('Sambungan terganggu. Sedang cuba semula...'));
-  document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'visible') daftarPeranti(); });
-  window.addEventListener('pagehide', () => fbDel(`bilik/${P.kod}/pemain/p${P.team}/${P.dev}`));
 }
-function daftarPeranti(){ fbPut(`bilik/${P.kod}/pemain/p${P.team}/${P.dev}`, Date.now()); }
+function buangPeerPemain(){ const p = P.peer; P.peer = null; P.conn = null; P.sedang = false; clearTimeout(P.hadT); if(p) try{ p.destroy(); }catch(e){} }
+function cubaLagi(ms){ clearTimeout(P.cubaT); if(!P.tamat) P.cubaT = setTimeout(sambungPemain, ms || 2000); }
+function tamatPemain(tajuk, teks){
+  if(P.tamat) return;
+  P.tamat = true; clearTimeout(P.cubaT);
+  if(G) G.state = 'tunggu';
+  lapisan(`<h2>${tajuk}</h2><p class="sub">${teks}</p>`);
+  buangPeerPemain();
+}
+function sambungPemain(){
+  if(P.tamat || P.sedang || (P.conn && P.conn.open)) return;
+  P.sedang = true;
+  clearTimeout(P.hadT);
+  P.hadT = setTimeout(() => { if(!P.sedang) return; buangPeerPemain(); if(P.pernah) toast('Sambungan lambat. Sedang cuba semula...'); cubaLagi(500); }, 15000);
+  if(!P.peer || P.peer.destroyed){
+    const baru = new Peer(); P.peer = baru;
+    baru.on('error', err => {
+      if(P.peer !== baru || P.tamat) return;
+      if(err.type === 'peer-unavailable'){
+        // Skrin utama tiada. Sebelum ini pernah sambung? Mungkin skrin utama terputus seketika, jadi cuba beberapa kali dulu.
+        if(!P.pernah){ tamatPemain('Bilik tidak dijumpai', `Kod bilik ${P.kod} sudah tamat atau salah. Imbas semula QR di skrin cikgu.`); return; }
+        if(++P.gagal > 4){ tamatPemain('Permainan sudah ditutup', 'Cikgu sudah tutup bilik ini. Imbas QR baharu untuk main lagi.'); return; }
+        P.sedang = false; P.conn = null; clearTimeout(P.hadT); cubaLagi(2500); return;
+      }
+      buangPeerPemain(); cubaLagi(3000);
+    });
+  }
+  const peer = P.peer;
+  if(peer.open) sambungKeHos(peer);
+  else { peer.once('open', () => sambungKeHos(peer)); if(peer.disconnected) peer.reconnect(); }
+}
+function sambungKeHos(peer){
+  if(P.peer !== peer || P.tamat) return;
+  const conn = peer.connect(idHos(P.kod), { reliable:true, serialization:'json', metadata:{ pasukan:P.team, dev:P.dev } });
+  P.conn = conn;
+  conn.on('open', () => {
+    if(P.conn !== conn) return;
+    P.sedang = false; clearTimeout(P.hadT);
+    if(P.pernah && P.gagal >= 0) toast('Bersambung semula ✔');
+    P.gagal = 0;
+  });
+  conn.on('data', m => {
+    if(P.conn !== conn || !m || typeof m !== 'object') return;
+    if(m.t === 'info'){ if(!G || G.mode !== 'pemain') sediaPemain(m); P.pernah = true; }
+    else if(m.t === 'k'){ if(G && G.mode === 'pemain') terimaKeadaan(m.d); }
+    else if(m.t === 'tutup') tamatPemain('Permainan sudah ditutup', 'Cikgu sudah tutup bilik ini. Imbas QR baharu untuk main lagi.');
+  });
+  conn.on('close', () => {
+    if(P.conn !== conn || P.tamat) return;
+    P.conn = null; P.sedang = false; clearTimeout(P.hadT);
+    toast('Sambungan terputus. Sedang cuba semula...'); cubaLagi(1500);
+  });
+  conn.on('error', () => {});
+}
 function lapisanTunggu(){
   const t = P.team;
   lapisan(`<div class="besar-pasukan">${t ? '🔴' : '🔵'}</div><h2 style="color:${t ? 'var(--merah-g)' : 'var(--biru-g)'}">${NAMA_PASUKAN[t]}</h2>
